@@ -204,18 +204,28 @@ with no shared vertices. The Pikachu tail is connected to the body mesh
 (same continuous surface), so it remains in a single Ext 1 component.
 Separating it would require bottleneck detection and cut-plane generation.
 
-### Phase 4b–d: Remaining (not started)
+### Phase 4b–d: Full Automation ✅ COMPLETE
 
-**What it does:** Automatically determines the best cut strategy without
-user input. Handles edge cases. Names parts semantically.
+**What it does:** Automatically determines assembly order, orients parts
+for printing, names parts semantically, handles wraparound regions, and
+distributes parts across build plates.
 
-**Key operations:**
-1. Auto-detect assembly order (which part goes on first)
-2. Orient cut planes to minimize support material during printing
-3. Name parts based on position/role ("Head_Top", "Body_Lower", "Left_Ear")
-4. Handle concave colored regions that require multi-axis insertion
-5. Split across multiple build plates if parts exceed bed size
-6. Bottleneck detection for same-color protrusions (e.g. Pikachu tail)
+**Key operations (all implemented):**
+1. Assembly order DAG — topological sort of insertion dependencies, printed
+   to output. Detects when inserting plug A requires passing through plug B.
+2. Print orientation — tests 7 candidate rotations per part, selects the one
+   minimizing overhang area (triangles with face normal >45° below horizontal).
+   Per-part build transforms in the output 3MF.
+3. Semantic part naming — position-based names from bounding box analysis
+   (Body, Back_Protrusion, Ext3_Top_Left, etc.) instead of Part_Ext3b.
+4. Wraparound detection — colored regions spanning >160° of boundary normal
+   divergence are split via cut plane through the mesh centroid, using PCA
+   to find the splitting axis. Activates the previously unused
+   `cut_mesh_by_plane()` function.
+5. Build plate splitting — greedy first-fit-decreasing bin packing on XY
+   footprints. Linked parts (body-plug pairs) prefer the same plate.
+   `--bed-size WxD` flag (default 256x256mm).
+6. Bottleneck detection for same-color protrusions (implemented in Phase 4a).
 
 ### Gate Criteria
 

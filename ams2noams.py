@@ -79,6 +79,10 @@ def parse_args():
                    help="Minimum triangle count for a component to become a separate part (default: 50)")
     p.add_argument("--no-auto-split", action="store_true",
                    help="Disable automatic protrusion detection and splitting on body mesh")
+    p.add_argument("--no-orient", action="store_true",
+                   help="Disable automatic print orientation optimization")
+    p.add_argument("--bed-size", type=str, default="256x256",
+                   help="Build plate size in mm as WxD (default: 256x256)")
     return p.parse_args()
 
 
@@ -627,6 +631,44 @@ def find_and_separate_protrusions(submesh, min_component=50):
     return [body_sub, prot_sub]
 
 
+def detect_and_split_wraparound(submesh, angle_threshold=160.0):
+    if "normals" not in submesh:
+        return None
+    loops = find_boundary_loops(submesh["tris"])
+    if not loops:
+        return None
+
+    verts = submesh["verts"]
+    normals = submesh["normals"]
+
+    for loop in loops:
+        if len(loop) < 6:
+            continue
+        loop_normals = normals[loop]
+        mean_n = loop_normals.mean(axis=0)
+        mn = np.linalg.norm(mean_n)
+        if mn < 1e-12:
+            continue
+        mean_n /= mn
+        dots = np.clip(np.einsum("ij,j->i", loop_normals, mean_n), -1.0, 1.0)
+        max_dev = np.degrees(np.arccos(dots.min()))
+        if max_dev >= angle_threshold / 2.0:
+            positions = np.array([[float(c) for c in verts[v]] for v in loop],
+                                 dtype=np.float64)
+            centroid = positions.mean(axis=0)
+            centered = positions - centroid
+            _, _, vh = np.linalg.svd(centered, full_matrices=False)
+            split_normal = vh[-1]
+            all_positions = np.array([[float(c) for c in v] for v in verts],
+                                     dtype=np.float64)
+            mesh_centroid = all_positions.mean(axis=0)
+            above, below = cut_mesh_by_plane(submesh, mesh_centroid, split_normal)
+            if (above is not None and below is not None
+                    and len(above["tris"]) > 10 and len(below["tris"]) > 10):
+                return [above, below]
+    return None
+
+
 def split_components(submesh, min_triangles=4):
     tris = submesh["tris"]
     verts = submesh["verts"]
@@ -965,7 +1007,7 @@ def close_with_depth(submesh, depth, clearance=0.0, snap=0.0,
                      slide_mode="auto"):
     loops = find_boundary_loops(submesh["tris"])
     if not loops:
-        return 0, {}, (0, 0)
+        return 0, {}, (0, 0), []
 
     verts = submesh["verts"]
     tris = submesh["tris"]
@@ -975,6 +1017,7 @@ def close_with_depth(submesh, depth, clearance=0.0, snap=0.0,
     safe_depths = {}
     slide_uniform_count = 0
     slide_pervertex_count = 0
+    loop_records = []
 
     def _append_vert(pos, normal_vec):
         nonlocal normals
@@ -1087,6 +1130,10 @@ def close_with_depth(submesh, depth, clearance=0.0, snap=0.0,
                 b = loop[(i + 1) % n]
                 tris.append((b, a, c_idx))
                 added += 1
+            loop_records.append({
+                "centroid": centroid, "cap_normal": cap_normal,
+                "depth": 0.0, "is_body": (clearance == 0), "perimeter": 0.0,
+            })
             continue
 
         # Safety check 2 (body only): verify offset ring stays inside body
@@ -1154,6 +1201,10 @@ def close_with_depth(submesh, depth, clearance=0.0, snap=0.0,
                         b = loop[(i + 1) % n]
                         tris.append((b, a, c_idx))
                         added += 1
+                    loop_records.append({
+                        "centroid": centroid, "cap_normal": cap_normal,
+                        "depth": 0.0, "is_body": True, "perimeter": 0.0,
+                    })
                     continue
                 if loop_depth < depth:
                     taper_shrink = loop_depth * np.tan(np.radians(taper_deg)) \
@@ -1299,9 +1350,337 @@ def close_with_depth(submesh, depth, clearance=0.0, snap=0.0,
                 tris.append((base_idx + pv1, base_idx + pv2, base_idx + pv3))
                 added += 1
 
+        loop_records.append({
+            "centroid": centroid,
+            "cap_normal": cap_normal,
+            "depth": loop_depth,
+            "is_body": (clearance == 0),
+            "perimeter": perimeter,
+        })
+
     submesh["normals"] = normals
     submesh["face_count"] = len(tris)
-    return added, safe_depths, (slide_uniform_count, slide_pervertex_count)
+    return added, safe_depths, (slide_uniform_count, slide_pervertex_count), loop_records
+
+
+def compute_part_bbox(submesh):
+    positions = np.array([[float(c) for c in v] for v in submesh["verts"]],
+                         dtype=np.float64)
+    return positions.min(axis=0), positions.max(axis=0)
+
+
+def check_insertion_blocked(plug_a_bbox, plug_a_normal, plug_b_bbox):
+    a_min, a_max = plug_a_bbox
+    b_min, b_max = plug_b_bbox
+    insertion = -plug_a_normal
+    extent = np.max(a_max - a_min) + np.max(b_max - b_min) + 50.0
+    swept_min = np.minimum(a_min, a_min + insertion * extent)
+    swept_max = np.maximum(a_max, a_max + insertion * extent)
+    return np.all(swept_min <= b_max) and np.all(swept_max >= b_min)
+
+
+def compute_assembly_order(submeshes, loop_records, default_extruder):
+    body_loops = [lr for lr in loop_records if lr["is_body"] and lr["depth"] > 0]
+    plug_loops = [lr for lr in loop_records if not lr["is_body"] and lr["depth"] > 0]
+
+    plug_keys = set()
+    for pl in plug_loops:
+        for bl in body_loops:
+            dist = np.linalg.norm(pl["centroid"] - bl["centroid"])
+            if dist < 3.0:
+                plug_keys.add(pl["part_key"])
+                break
+
+    if len(plug_keys) < 2:
+        order = {}
+        body_keys = [k for k in submeshes if k[0] == default_extruder]
+        step = 1
+        for bk in sorted(body_keys):
+            order[bk] = step
+            step += 1
+        for pk in sorted(plug_keys):
+            order[pk] = step
+            step += 1
+        for k in sorted(submeshes):
+            if k not in order:
+                order[k] = step
+                step += 1
+        return order, {}
+
+    plug_bboxes = {}
+    plug_normals = {}
+    for pk in plug_keys:
+        plug_bboxes[pk] = compute_part_bbox(submeshes[pk])
+        normals_for_key = [lr["cap_normal"] for lr in plug_loops
+                           if lr["part_key"] == pk]
+        if normals_for_key:
+            plug_normals[pk] = normals_for_key[0]
+
+    prereqs = {k: set() for k in plug_keys}
+    for a in plug_keys:
+        if a not in plug_normals:
+            continue
+        for b in plug_keys:
+            if a == b:
+                continue
+            if check_insertion_blocked(plug_bboxes[a], plug_normals[a],
+                                       plug_bboxes[b]):
+                prereqs[a].add(b)
+
+    ordered = []
+    visited = set()
+    remaining = set(plug_keys)
+    while remaining:
+        ready = [k for k in remaining if prereqs[k] <= visited]
+        if not ready:
+            print("Warning: assembly order cycle detected, breaking arbitrarily",
+                  file=sys.stderr)
+            ready = [min(remaining)]
+        for k in sorted(ready):
+            ordered.append(k)
+            visited.add(k)
+            remaining.discard(k)
+
+    order = {}
+    step = 1
+    body_keys = sorted(k for k in submeshes if k[0] == default_extruder)
+    for bk in body_keys:
+        order[bk] = step
+        step += 1
+    for pk in ordered:
+        order[pk] = step
+        step += 1
+    for k in sorted(submeshes):
+        if k not in order:
+            order[k] = step
+            step += 1
+    edges = {k: prereqs.get(k, set()) for k in plug_keys}
+    return order, edges
+
+
+def classify_position(centroid, model_center, model_span):
+    labels = []
+    rel = centroid - model_center
+    for axis, neg_name, pos_name in [(2, "Bottom", "Top"),
+                                      (0, "Left", "Right"),
+                                      (1, "Front", "Back")]:
+        if model_span[axis] < 1.0:
+            continue
+        frac = rel[axis] / (model_span[axis] / 2.0) if model_span[axis] > 0 else 0
+        if abs(frac) < 0.4:
+            continue
+        labels.append(pos_name if frac > 0 else neg_name)
+    return "_".join(labels) if labels else "Center"
+
+
+def compute_part_names(submeshes, default_extruder, protrusion_keys=None):
+    if protrusion_keys is None:
+        protrusion_keys = set()
+    bboxes = {}
+    centroids = {}
+    for key, sm in submeshes.items():
+        bb_min, bb_max = compute_part_bbox(sm)
+        bboxes[key] = (bb_min, bb_max)
+        centroids[key] = (bb_min + bb_max) / 2.0
+
+    all_mins = np.array([bboxes[k][0] for k in submeshes])
+    all_maxs = np.array([bboxes[k][1] for k in submeshes])
+    model_min = all_mins.min(axis=0)
+    model_max = all_maxs.max(axis=0)
+    model_center = (model_min + model_max) / 2.0
+    model_span = model_max - model_min
+
+    body_keys = sorted(k for k in submeshes if k[0] == default_extruder
+                       and k not in protrusion_keys)
+    body_sizes = {k: submeshes[k]["face_count"] for k in body_keys}
+
+    labels = {}
+    for key in sorted(submeshes):
+        ext, comp = key
+        pos = classify_position(centroids[key], model_center, model_span)
+        if ext == default_extruder:
+            if key in protrusion_keys:
+                labels[key] = f"{pos}_Protrusion"
+            elif len(body_keys) == 1:
+                labels[key] = "Body"
+            else:
+                if body_sizes.get(key, 0) == max(body_sizes.values()):
+                    labels[key] = "Body"
+                else:
+                    labels[key] = f"Body_{pos}"
+        else:
+            same_ext = [k for k in submeshes if k[0] == ext]
+            if len(same_ext) == 1:
+                labels[key] = f"Ext{ext}_{pos}"
+            else:
+                labels[key] = f"Ext{ext}_{pos}"
+
+    seen = {}
+    for key in sorted(labels):
+        name = labels[key]
+        if name in seen:
+            prev_key = seen[name]
+            if prev_key is not None:
+                labels[prev_key] = f"{labels[prev_key]}_a"
+                seen[name] = None
+            count = sum(1 for v in labels.values() if v.startswith(name + "_")
+                        and v[-1].islower() and len(v) == len(name) + 2)
+            labels[key] = f"{name}_{chr(97 + count)}"
+        else:
+            seen[name] = key
+
+    return labels
+
+
+CANDIDATE_ROTATIONS = [
+    np.eye(3),
+    np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=float),
+    np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=float),
+    np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=float),
+    np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], dtype=float),
+    np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]], dtype=float),
+    np.array([[-1, 0, 0], [0, 1, 0], [0, 0, -1]], dtype=float),
+]
+
+
+def compute_overhang_area(positions, tri_indices, rotation):
+    cos_thresh = -np.cos(np.radians(45))
+    p0 = (rotation @ positions[tri_indices[:, 0]].T).T
+    p1 = (rotation @ positions[tri_indices[:, 1]].T).T
+    p2 = (rotation @ positions[tri_indices[:, 2]].T).T
+    normals = np.cross(p1 - p0, p2 - p0)
+    areas = np.linalg.norm(normals, axis=1) * 0.5
+    total_area = areas.sum()
+    safe_areas = np.maximum(areas, 1e-12)
+    nz = normals[:, 2] / (safe_areas * 2.0)
+    overhang_mask = nz < cos_thresh
+    total_overhang = areas[overhang_mask].sum()
+    return total_overhang, total_area
+
+
+def find_best_orientation(submesh):
+    positions = np.array([[float(c) for c in v] for v in submesh["verts"]],
+                         dtype=np.float64)
+    tri_indices = np.array(submesh["tris"], dtype=np.int64)
+    best_rot = CANDIDATE_ROTATIONS[0]
+    best_overhang, total_area = compute_overhang_area(positions, tri_indices, best_rot)
+    default_overhang = best_overhang
+    for rot in CANDIDATE_ROTATIONS[1:]:
+        overhang, _ = compute_overhang_area(positions, tri_indices, rot)
+        if overhang < best_overhang:
+            best_overhang = overhang
+            best_rot = rot
+    if default_overhang - best_overhang < 0.05 * total_area:
+        return np.eye(3)
+    return best_rot
+
+
+def format_build_transform(rotation, translation):
+    r = rotation.flatten()
+    t = translation
+    return (f"{r[0]:.6g} {r[1]:.6g} {r[2]:.6g} "
+            f"{r[3]:.6g} {r[4]:.6g} {r[5]:.6g} "
+            f"{r[6]:.6g} {r[7]:.6g} {r[8]:.6g} "
+            f"{t[0]:.6g} {t[1]:.6g} {t[2]:.6g}")
+
+
+def compute_orientations(submeshes, base_transform_str, no_orient=False):
+    transforms = {}
+    base_parts = base_transform_str.split()
+    base_rot = np.array([float(x) for x in base_parts[:9]]).reshape(3, 3)
+    base_trans = np.array([float(x) for x in base_parts[9:12]])
+
+    orient_count = 0
+    for key in sorted(submeshes):
+        if no_orient:
+            transforms[key] = base_transform_str
+            continue
+        rot = find_best_orientation(submeshes[key])
+        if np.allclose(rot, np.eye(3)):
+            transforms[key] = base_transform_str
+        else:
+            combined_rot = rot @ base_rot
+            bb_min, bb_max = compute_part_bbox(submeshes[key])
+            center = (bb_min + bb_max) / 2.0
+            new_center = combined_rot @ center
+            offset = base_trans + center - new_center
+            transforms[key] = format_build_transform(combined_rot, offset)
+            orient_count += 1
+    return transforms, orient_count
+
+
+def assign_plates(submeshes, build_transforms, bed_w, bed_d, assembly_edges):
+    footprints = {}
+    for key in sorted(submeshes):
+        bb_min, bb_max = compute_part_bbox(submeshes[key])
+        t_str = build_transforms[key] if isinstance(build_transforms, dict) else build_transforms
+        parts = t_str.split()
+        rot = np.array([float(x) for x in parts[:9]]).reshape(3, 3)
+        corners = np.array([[bb_min[0], bb_min[1], bb_min[2]],
+                            [bb_max[0], bb_min[1], bb_min[2]],
+                            [bb_min[0], bb_max[1], bb_min[2]],
+                            [bb_max[0], bb_max[1], bb_min[2]],
+                            [bb_min[0], bb_min[1], bb_max[2]],
+                            [bb_max[0], bb_min[1], bb_max[2]],
+                            [bb_min[0], bb_max[1], bb_max[2]],
+                            [bb_max[0], bb_max[1], bb_max[2]]])
+        rotated = (rot @ corners.T).T
+        w = rotated[:, 0].max() - rotated[:, 0].min()
+        d = rotated[:, 1].max() - rotated[:, 1].min()
+        footprints[key] = (w, d)
+
+    linked = {}
+    for k, prereqs in assembly_edges.items():
+        for p in prereqs:
+            linked.setdefault(k, set()).add(p)
+            linked.setdefault(p, set()).add(k)
+
+    sorted_keys = sorted(submeshes, key=lambda k: footprints[k][0] * footprints[k][1],
+                          reverse=True)
+
+    plates = []
+    plate_map = {}
+
+    for key in sorted_keys:
+        if key in plate_map:
+            continue
+
+        group = [key]
+        if key in linked:
+            for partner in sorted(linked[key]):
+                if partner not in plate_map:
+                    group.append(partner)
+
+        placed = False
+        for pi, (used_w, used_d, plate_keys) in enumerate(plates):
+            max_w = max(footprints[k][0] for k in group)
+            total_d = sum(footprints[k][1] for k in group)
+            if used_w + max_w <= bed_w and max(used_d, total_d) <= bed_d:
+                plates[pi] = (used_w + max_w + 5.0, max(used_d, total_d),
+                               plate_keys + group)
+                for k in group:
+                    plate_map[k] = pi + 1
+                placed = True
+                break
+
+        if not placed:
+            max_w = max(footprints[k][0] for k in group)
+            total_d = sum(footprints[k][1] for k in group)
+            if max_w > bed_w or total_d > bed_d:
+                for k in group:
+                    if footprints[k][0] > bed_w or footprints[k][1] > bed_d:
+                        print(f"Warning: {part_name(k, submeshes)} exceeds bed size "
+                              f"({footprints[k][0]:.1f}x{footprints[k][1]:.1f}mm)",
+                              file=sys.stderr)
+            plates.append((max_w, total_d, group))
+            for k in group:
+                plate_map[k] = len(plates)
+
+    for key in sorted(submeshes):
+        if key not in plate_map:
+            plate_map[key] = 1
+
+    return plate_map, len(plates)
 
 
 def verify_watertight(submesh, label):
@@ -1349,7 +1728,12 @@ def part_ids(submeshes):
     return ids
 
 
+_part_labels = {}
+
+
 def part_name(key, submeshes):
+    if _part_labels and key in _part_labels:
+        return _part_labels[key]
     ext, comp = key
     same_ext = [k for k in submeshes if k[0] == ext]
     if len(same_ext) == 1:
@@ -1357,7 +1741,7 @@ def part_name(key, submeshes):
     return f"Part_Ext{ext}{chr(97 + comp)}"
 
 
-def write_main_model(submeshes, build_transform, metadata_xml):
+def write_main_model(submeshes, build_transforms, metadata_xml):
     buf = io.StringIO()
     buf.write(MODEL_HEADER)
     buf.write(metadata_xml)
@@ -1379,8 +1763,9 @@ def write_main_model(submeshes, build_transform, metadata_xml):
 
     for key in sorted(submeshes):
         _, wrapper_id = ids[key]
+        t = build_transforms[key] if isinstance(build_transforms, dict) else build_transforms
         buf.write(f'  <item objectid="{wrapper_id}" p:UUID="{new_uuid()}"'
-                  f' transform="{build_transform}" printable="1"/>\n')
+                  f' transform="{t}" printable="1"/>\n')
 
     buf.write(" </build>\n")
     buf.write("</model>\n")
@@ -1400,7 +1785,7 @@ def write_rels(submeshes):
     return buf.getvalue()
 
 
-def write_model_settings(submeshes):
+def write_model_settings(submeshes, plate_map=None):
     buf = io.StringIO()
     buf.write('<?xml version="1.0" encoding="UTF-8"?>\n')
     buf.write("<config>\n")
@@ -1429,18 +1814,24 @@ def write_model_settings(submeshes):
         buf.write(f"    </part>\n")
         buf.write(f"  </object>\n")
 
-    buf.write("  <plate>\n")
-    buf.write('    <metadata key="plater_id" value="1"/>\n')
-    buf.write('    <metadata key="plater_name" value=""/>\n')
-    buf.write('    <metadata key="locked" value="false"/>\n')
-    for key in sorted(submeshes):
-        _, wrapper_id = ids[key]
-        buf.write(f"    <model_instance>\n")
-        buf.write(f'      <metadata key="object_id" value="{wrapper_id}"/>\n')
-        buf.write(f'      <metadata key="instance_id" value="0"/>\n')
-        buf.write(f'      <metadata key="identify_id" value="{wrapper_id}"/>\n')
-        buf.write(f"    </model_instance>\n")
-    buf.write("  </plate>\n")
+    if plate_map is None:
+        plate_map = {k: 1 for k in submeshes}
+    n_plates = max(plate_map.values()) if plate_map else 1
+    for plate_num in range(1, n_plates + 1):
+        buf.write("  <plate>\n")
+        buf.write(f'    <metadata key="plater_id" value="{plate_num}"/>\n')
+        buf.write(f'    <metadata key="plater_name" value=""/>\n')
+        buf.write(f'    <metadata key="locked" value="false"/>\n')
+        for key in sorted(submeshes):
+            if plate_map.get(key, 1) != plate_num:
+                continue
+            _, wrapper_id = ids[key]
+            buf.write(f"    <model_instance>\n")
+            buf.write(f'      <metadata key="object_id" value="{wrapper_id}"/>\n')
+            buf.write(f'      <metadata key="instance_id" value="0"/>\n')
+            buf.write(f'      <metadata key="identify_id" value="{wrapper_id}"/>\n')
+            buf.write(f"    </model_instance>\n")
+        buf.write("  </plate>\n")
 
     buf.write("</config>\n")
     return buf.getvalue()
@@ -1467,7 +1858,8 @@ def is_stale(name):
     return False
 
 
-def write_output(input_path, submeshes, build_transform, metadata_xml, output_path):
+def write_output(input_path, submeshes, build_transform, metadata_xml, output_path,
+                  plate_map=None):
     with zipfile.ZipFile(input_path, "r") as zf_in:
         with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf_out:
             ids = part_ids(submeshes)
@@ -1482,13 +1874,17 @@ def write_output(input_path, submeshes, build_transform, metadata_xml, output_pa
             zf_out.writestr("3D/_rels/3dmodel.model.rels",
                             write_rels(submeshes).encode("utf-8"))
             zf_out.writestr("Metadata/model_settings.config",
-                            write_model_settings(submeshes).encode("utf-8"))
+                            write_model_settings(submeshes, plate_map=plate_map).encode("utf-8"))
             zf_out.writestr("Metadata/cut_information.xml",
                             write_cut_information(submeshes).encode("utf-8"))
+            n_plates = max(plate_map.values()) if plate_map else 1
+            filament_data = {}
+            for pi in range(1, n_plates + 1):
+                filament_data[f"plate_{pi}"] = {"nozzle_sequence": [],
+                                                 "optimal_assignment": [],
+                                                 "sequence": []}
             zf_out.writestr("Metadata/filament_sequence.json",
-                            json.dumps({"plate_1": {"nozzle_sequence": [],
-                                                    "optimal_assignment": [],
-                                                    "sequence": []}}).encode("utf-8"))
+                            json.dumps(filament_data).encode("utf-8"))
 
             for info in zf_in.infolist():
                 if not is_stale(info.filename):
@@ -1539,6 +1935,7 @@ def main():
     submeshes = {}
     split_info = {}
     protrusion_info = {}
+    protrusion_keys = set()
     for ext in sorted(raw_submeshes):
         components = split_components(raw_submeshes[ext], min_triangles=args.min_component)
         if len(components) > 1:
@@ -1553,9 +1950,25 @@ def main():
                     protrusion_info[ext] = protrusion_info.get(ext, 0) + len(parts) - 1
             else:
                 parts = [comp]
-            for part in parts:
+            for pi, part in enumerate(parts):
                 submeshes[(ext, sub_idx)] = part
+                if pi > 0:
+                    protrusion_keys.add((ext, sub_idx))
                 sub_idx += 1
+
+    wraparound_splits = 0
+    for key in list(submeshes):
+        ext, comp = key
+        if ext == default_extruder:
+            continue
+        halves = detect_and_split_wraparound(submeshes[key])
+        if halves is not None:
+            del submeshes[key]
+            max_idx = max(k[1] for k in submeshes if k[0] == ext) + 1 if \
+                any(k[0] == ext for k in submeshes) else 0
+            for hi, half in enumerate(halves):
+                submeshes[(ext, max_idx + hi)] = half
+            wraparound_splits += 1
 
     snap_val = 0.0 if args.no_snap else args.snap
     peg_on = args.peg and not args.no_peg
@@ -1568,6 +1981,7 @@ def main():
     body_depth_limits = {}
     total_slide_uniform = 0
     total_slide_pervertex = 0
+    all_loop_records = []
     if not args.no_close:
         for key in sorted(submeshes):
             ext, comp = key
@@ -1579,7 +1993,7 @@ def main():
                 p_cl = args.clearance if is_body else 0.0
                 ext_peg_r = 0.0 if skip_peg else peg_r
                 ext_peg_l = 0.0 if skip_peg else peg_l
-                n_added, dl, (su, sp) = close_with_depth(
+                n_added, dl, (su, sp), lrecs = close_with_depth(
                     submeshes[key], args.depth, cl, sn,
                     peg_radius=ext_peg_r,
                     peg_length=ext_peg_l,
@@ -1592,6 +2006,9 @@ def main():
                     slide_mode=args.slide_mode)
                 total_slide_uniform += su
                 total_slide_pervertex += sp
+                for lr in lrecs:
+                    lr["part_key"] = key
+                all_loop_records.extend(lrecs)
                 if is_body:
                     body_depth_limits.update(dl)
             else:
@@ -1620,7 +2037,23 @@ def main():
         for key in sorted(submeshes):
             verify_watertight(submeshes[key], part_name(key, submeshes))
 
-    write_output(args.input, submeshes, build_transform, metadata_xml, output_path)
+    assembly_order, assembly_edges = compute_assembly_order(
+        submeshes, all_loop_records, default_extruder)
+
+    global _part_labels
+    _part_labels = compute_part_names(submeshes, default_extruder,
+                                       protrusion_keys=protrusion_keys)
+
+    build_transforms, orient_count = compute_orientations(
+        submeshes, build_transform, no_orient=args.no_orient)
+
+    bed_parts = args.bed_size.split("x")
+    bed_w, bed_d = float(bed_parts[0]), float(bed_parts[1])
+    plate_map, n_plates = assign_plates(submeshes, build_transforms,
+                                         bed_w, bed_d, assembly_edges)
+
+    write_output(args.input, submeshes, build_transforms, metadata_xml, output_path,
+                 plate_map=plate_map)
 
     elapsed = time.monotonic() - t0
 
@@ -1635,6 +2068,8 @@ def main():
         print(f"\nComponent splits: {', '.join(f'Ext {e}: {n}' for e, n in sorted(split_info.items()))}")
     if protrusion_info:
         print(f"Protrusion splits: {', '.join(f'Ext {e}: {n} protrusion(s)' for e, n in sorted(protrusion_info.items()))}")
+    if wraparound_splits > 0:
+        print(f"Wraparound splits: {wraparound_splits} region(s) split for multi-axis insertion")
     if total_closing > 0:
         print(f"Closing triangles added: {total_closing:,} (across {len(closing_stats)} parts)")
     if use_depth and args.clearance > 0:
@@ -1646,8 +2081,24 @@ def main():
     if use_depth and (total_slide_uniform + total_slide_pervertex) > 0:
         print(f"Slide direction: {total_slide_uniform} uniform, "
               f"{total_slide_pervertex} per-vertex (mode={args.slide_mode})")
+    if orient_count > 0:
+        print(f"Print orientation: {orient_count} part(s) rotated to reduce overhangs")
+    if n_plates > 1:
+        print(f"Build plates: {n_plates} (bed size {bed_w:.0f}x{bed_d:.0f}mm)")
     if boundary_count > 0:
         print(f"Boundary triangles demoted to default extruder: {boundary_count}", file=sys.stderr)
+    if assembly_order:
+        ordered_parts = sorted(assembly_order.keys(), key=lambda k: assembly_order[k])
+        print(f"\nAssembly order:")
+        for k in ordered_parts:
+            name = part_name(k, submeshes)
+            step = assembly_order[k]
+            deps = assembly_edges.get(k, set())
+            dep_str = ""
+            if deps:
+                dep_names = ", ".join(part_name(d, submeshes) for d in sorted(deps))
+                dep_str = f"  (after {dep_names})"
+            print(f"  {step}. {name}{dep_str}")
     print(f"Completed in {elapsed:.1f}s")
 
 
