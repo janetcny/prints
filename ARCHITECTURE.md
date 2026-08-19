@@ -144,7 +144,7 @@ and a cheek loop has very different geometry from a tail loop.
 
 ---
 
-## Phase 3: Connectors & Tolerances
+## Phase 3: Connectors & Tolerances ✅ COMPLETE
 
 **What it does:** Adds mechanical connectors (peg/hole pairs) at cut
 interfaces between body sub-parts and between body and colored insets. Applies

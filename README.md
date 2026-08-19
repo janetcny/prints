@@ -35,7 +35,7 @@ python ams2noams.py input.3mf -o output.3mf
 |-------|-------------|--------|
 | 1 | Color separation | Done |
 | 2 | Depth-offset cavity/plug | Done |
-| 3 | Connectors & tolerances | Not started |
+| 3 | Connectors & tolerances | Done |
 | 4a | Connected-component splitting | Done |
 | 4b–d | Full automation (assembly order, cut planes, semantic naming) | Not started |
 
