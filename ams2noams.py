@@ -4,12 +4,14 @@
 import argparse
 import io
 import json
+import math
+import tempfile
 import os
 import sys
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import numpy as np
 
@@ -37,7 +39,29 @@ STALE_PREFIXES = (
 )
 
 
-def parse_args():
+def positive_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    return number
+
+
+def nonnegative_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite nonnegative number")
+    return number
+
+
+def bed_dimensions(value):
+    try:
+        width, depth = value.lower().split("x")
+        return positive_float(width), positive_float(depth)
+    except (ValueError, argparse.ArgumentTypeError):
+        raise argparse.ArgumentTypeError("bed size must be positive WxD, e.g. 256x256") from None
+
+
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Convert AMS .3mf to No-AMS .3mf")
     p.add_argument("input", help="Input AMS .3mf file")
     p.add_argument("-o", "--output", help="Output .3mf file (default: {input}_NoAMS.3mf)")
@@ -45,17 +69,17 @@ def parse_args():
                    help="Skip hole closing (output open surface patches)")
     p.add_argument("--no-cavity", action="store_true",
                    help="Use flat centroid caps instead of depth-offset cavities")
-    p.add_argument("--depth", type=float, default=1.0,
+    p.add_argument("--depth", type=positive_float, default=1.0,
                    help="Cavity/plug depth in mm (default: 1.0)")
-    p.add_argument("--clearance", type=float, default=0.15,
+    p.add_argument("--clearance", type=nonnegative_float, default=0.15,
                    help="Plug-to-cavity clearance gap in mm (default: 0.15)")
-    p.add_argument("--snap", type=float, default=0.15,
+    p.add_argument("--snap", type=nonnegative_float, default=0.15,
                    help="Snap ridge interference in mm (default: 0.15)")
     p.add_argument("--no-snap", action="store_true",
                    help="Disable snap ridge (equivalent to --snap 0)")
-    p.add_argument("--peg-radius", type=float, default=1.5,
+    p.add_argument("--peg-radius", type=positive_float, default=1.5,
                    help="Cylinder peg radius in mm (default: 1.5)")
-    p.add_argument("--peg-length", type=float, default=3.0,
+    p.add_argument("--peg-length", type=positive_float, default=3.0,
                    help="Cylinder peg length in mm (default: 3.0)")
     p.add_argument("--peg", action="store_true",
                    help="Enable cylinder peg connectors (off by default)")
@@ -65,13 +89,13 @@ def parse_args():
                    help="FFT harmonics to keep for boundary smoothing (default: 20, lower=smoother, 0=off)")
     p.add_argument("--no-smooth", action="store_true",
                    help="Disable boundary loop smoothing")
-    p.add_argument("--min-peg-perimeter", type=float, default=30.0,
+    p.add_argument("--min-peg-perimeter", type=nonnegative_float, default=30.0,
                    help="Skip peg/hole on loops with perimeter below this (mm, default: 30)")
     p.add_argument("--no-peg-ext", type=int, nargs="+", default=[],
                    help="Extruder numbers to exclude from peg/hole generation")
-    p.add_argument("--taper", type=float, default=20.0,
+    p.add_argument("--taper", type=nonnegative_float, default=20.0,
                    help="Taper angle in degrees for cavity/plug walls (default: 20.0, wider at opening)")
-    p.add_argument("--min-wall", type=float, default=0.8,
+    p.add_argument("--min-wall", type=positive_float, default=0.8,
                    help="Minimum wall thickness in mm between cavity and body surface (default: 0.8)")
     p.add_argument("--slide-mode", choices=["auto", "normal", "uniform"], default="auto",
                    help="Slide direction: auto (adaptive per-loop), normal (per-vertex), uniform (per-loop mean)")
@@ -81,9 +105,12 @@ def parse_args():
                    help="Disable automatic protrusion detection and splitting on body mesh")
     p.add_argument("--no-orient", action="store_true",
                    help="Disable automatic print orientation optimization")
-    p.add_argument("--bed-size", type=str, default="256x256",
+    p.add_argument("--bed-size", type=bed_dimensions, default="256x256",
                    help="Build plate size in mm as WxD (default: 256x256)")
-    return p.parse_args()
+    args = p.parse_args(argv)
+    if args.min_component < 1 or args.smooth < 0 or args.taper >= 90:
+        p.error("min-component must be >= 1, smooth >= 0, and taper < 90 degrees")
+    return args
 
 
 def die(msg):
@@ -125,6 +152,8 @@ def read_source_model(zf):
     with zf.open("3D/3dmodel.model") as f:
         tree = ET.parse(f)
     root = tree.getroot()
+    if root.get("unit", "millimeter") != "millimeter":
+        die("Only millimeter input models are supported")
 
     metadata_lines = []
     for meta in root.findall(f"{{{NS_CORE}}}metadata"):
@@ -147,6 +176,14 @@ def read_source_model(zf):
     item = items[0]
     build_transform = item.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0")
 
+    try:
+        transform_values = [float(x) for x in build_transform.split()]
+    except ValueError:
+        die("Invalid build transform")
+    if len(transform_values) != 12 or not all(math.isfinite(x) for x in transform_values):
+        die("Build transform must contain 12 finite numbers")
+    if not np.allclose(transform_values[:9], [1,0,0,0,1,0,0,0,1], rtol=0, atol=1e-9):
+        die("Only identity rotation/scale with optional build translation is supported")
     target_objectid = item.get("objectid")
     mesh_model_path = None
 
@@ -154,21 +191,26 @@ def read_source_model(zf):
         if obj.get("id") == target_objectid:
             comps = obj.find(f"{{{NS_CORE}}}components")
             if comps is not None:
-                comp = comps.find(f"{{{NS_CORE}}}component")
+                components = comps.findall(f"{{{NS_CORE}}}component")
+                if len(components) != 1:
+                    die("Only one mesh component is supported")
+                comp = components[0]
                 if comp is not None:
+                    if comp.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0") != "1 0 0 0 1 0 0 0 1 0 0 0":
+                        die("Non-identity component transforms are not supported")
                     path = comp.get(f"{{{NS_PROD}}}path", "")
                     if path.startswith("/"):
                         path = path[1:]
                     mesh_model_path = path
             mesh_el = obj.find(f"{{{NS_CORE}}}mesh")
             if mesh_el is not None:
-                mesh_model_path = "__inline__"
+                mesh_model_path = "3D/3dmodel.model"
             break
 
     if not mesh_model_path:
         die(f"Could not find mesh for object id={target_objectid}")
 
-    if mesh_model_path != "__inline__" and mesh_model_path not in zf.namelist():
+    if mesh_model_path not in zf.namelist():
         die(f"Referenced model file not found in archive: {mesh_model_path}")
 
     return mesh_model_path, build_transform, "\n".join(metadata_lines)
@@ -194,9 +236,12 @@ def parse_mesh(zf, path):
     vertices = []
     triangles = []
 
+    mesh_count = 0
     with zf.open(path) as f:
         for event, elem in ET.iterparse(f, events=("end",)):
             tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if tag == "mesh":
+                mesh_count += 1
             if tag == "vertex":
                 vertices.append((elem.get("x"), elem.get("y"), elem.get("z")))
                 elem.clear()
@@ -208,6 +253,18 @@ def parse_mesh(zf, path):
                 triangles.append((v1, v2, v3, pc))
                 elem.clear()
 
+    if mesh_count != 1:
+        die("Exactly one mesh per input model is supported")
+    if not vertices or not triangles:
+        die("Mesh must contain vertices and triangles")
+    coordinates = np.asarray(vertices, dtype=float)
+    if not np.isfinite(coordinates).all():
+        die("Vertex coordinates must be finite")
+    for a, b, c, _ in triangles:
+        if min(a, b, c) < 0 or max(a, b, c) >= len(vertices):
+            die("Triangle vertex index is out of range")
+        if len({a, b, c}) != 3 or np.linalg.norm(np.cross(coordinates[b] - coordinates[a], coordinates[c] - coordinates[a])) == 0:
+            die("Degenerate triangle in input mesh")
     return vertices, triangles
 
 
@@ -1292,11 +1349,17 @@ def close_with_depth(submesh, depth, clearance=0.0, snap=0.0,
                 if a_has_lip or b_has_lip:
                     a_lip = lip_map[a] if a_has_lip else a
                     b_lip = lip_map[b] if b_has_lip else b
-                    tris.append((b, a, a_lip))
-                    tris.append((b, a_lip, b_lip))
+                    # A lip may collapse at just one endpoint. Do not emit a
+                    # repeated-index triangle when that endpoint stays put.
+                    if a_has_lip:
+                        tris.append((b, a, a_lip))
+                        added += 1
+                    if b_has_lip:
+                        tris.append((b, a_lip, b_lip))
+                        added += 1
                     tris.append((b_lip, a_lip, a_off))
                     tris.append((b_lip, a_off, b_off))
-                    added += 4
+                    added += 2
                 else:
                     tris.append((b, a, a_off))
                     tris.append((b, a_off, b_off))
@@ -1684,16 +1747,12 @@ def assign_plates(submeshes, build_transforms, bed_w, bed_d, assembly_edges):
 
 
 def verify_watertight(submesh, label):
-    half_edges = set()
-    for v1, v2, v3 in submesh["tris"]:
-        half_edges.add((v1, v2))
-        half_edges.add((v2, v3))
-        half_edges.add((v3, v1))
-
-    unpaired = sum(1 for a, b in half_edges if (b, a) not in half_edges)
-    if unpaired > 0:
-        print(f"Warning: {label} has {unpaired} unpaired half-edges (not watertight)",
-              file=sys.stderr)
+    edges = Counter()
+    for a, b, c in submesh["tris"]:
+        edges.update(((a, b), (b, c), (c, a)))
+    invalid = sum(count != 1 or edges[(b, a)] != 1 for (a, b), count in edges.items())
+    if invalid:
+        print(f"Warning: {label} has {invalid} invalid directed edges (not a closed manifold)", file=sys.stderr)
         return False
     return True
 
@@ -1858,7 +1917,7 @@ def is_stale(name):
     return False
 
 
-def write_output(input_path, submeshes, build_transform, metadata_xml, output_path,
+def _write_output(input_path, submeshes, build_transform, metadata_xml, output_path,
                   plate_map=None):
     with zipfile.ZipFile(input_path, "r") as zf_in:
         with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf_out:
@@ -1890,6 +1949,20 @@ def write_output(input_path, submeshes, build_transform, metadata_xml, output_pa
                 if not is_stale(info.filename):
                     data = zf_in.read(info.filename)
                     zf_out.writestr(info, data)
+
+
+def write_output(input_path, submeshes, build_transform, metadata_xml, output_path, plate_map=None):
+    """Finish the archive in a temporary file before replacing the destination."""
+    if os.path.realpath(input_path) == os.path.realpath(output_path) or (os.path.exists(output_path) and os.path.samefile(input_path, output_path)):
+        die("Input and output must be different files")
+    fd, temporary = tempfile.mkstemp(suffix=".3mf", dir=os.path.dirname(os.path.abspath(output_path)))
+    os.close(fd)
+    try:
+        _write_output(input_path, submeshes, build_transform, metadata_xml, temporary, plate_map)
+        os.replace(temporary, output_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def main():
@@ -2047,8 +2120,7 @@ def main():
     build_transforms, orient_count = compute_orientations(
         submeshes, build_transform, no_orient=args.no_orient)
 
-    bed_parts = args.bed_size.split("x")
-    bed_w, bed_d = float(bed_parts[0]), float(bed_parts[1])
+    bed_w, bed_d = args.bed_size
     plate_map, n_plates = assign_plates(submeshes, build_transforms,
                                          bed_w, bed_d, assembly_edges)
 
@@ -2102,5 +2174,12 @@ def main():
     print(f"Completed in {elapsed:.1f}s")
 
 
+def cli():
+    try:
+        main()
+    except (OSError, zipfile.BadZipFile, ET.ParseError, ValueError, KeyError) as exc:
+        die(str(exc))
+
+
 if __name__ == "__main__":
-    main()
+    cli()

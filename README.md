@@ -1,57 +1,77 @@
 # ams2noams
 
-A Python CLI tool that converts multi-color Bambu Studio AMS `.3mf` files into physically assemblable parts for printers without an AMS. Each color region becomes a separate part with cavity/plug geometry that can be printed individually and snapped or glued together.
+**An experimental geometry pipeline for printing multicolor models with a single-material printer.**
 
-## What it does
+Given a supported Bambu Studio painted `.3mf` mesh, the tool separates color regions and generates candidate cavity/plug geometry. The idea is to print colors separately and assemble them afterward. It is a computational-geometry project, not an AI model or a guarantee that arbitrary models can be assembled.
 
-1. **Color separation** — splits a single mesh into one part per extruder/color
-2. **Depth-offset cavity/plug** — colored regions become plugs that slide into matching cavities in the body
-3. **Connectors** — clearance gaps, snap ridges, and peg/hole connectors at part interfaces
-4. **Connected-component splitting** — geometrically disconnected regions within the same color become separate parts
-5. **Protrusion detection** — same-color protrusions (e.g. Pikachu tail) are separated via geodesic wavefront analysis
-6. **Assembly order** — determines which parts must be assembled before others (topological sort of insertion dependencies)
-7. **Semantic naming** — parts are named by position (Body, Back_Protrusion, Ext3_Top_Left) instead of Part_Ext3b
-8. **Print orientation** — each part is rotated to minimize overhang area
-9. **Wraparound splitting** — colored regions that wrap >180° around the body are split for multi-axis insertion
-10. **Build plate splitting** — parts are distributed across plates when they exceed bed size
+## Try it with an original sample
 
-## Usage
+Python 3.10+ is required. No printer, API key, or downloaded model is needed for the demo.
 
 ```bash
-python ams2noams.py input.3mf -o output.3mf --peg
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+python -m pip install -e .
+python examples/make_demo.py demo/two-color-cube.3mf
+ams2noams demo/two-color-cube.3mf -o demo/separated.3mf --no-auto-split --no-orient --no-smooth --no-snap
+python -m unittest discover -s tests -v
 ```
 
-### Options
+The sample is an original 20 mm cube with a contrasting top face. The converter produces two parts and prints face counts and a proposed assembly order. Open `demo/separated.3mf` in your slicer to inspect the result; arrange the parts before slicing. The automated regression checks archive integrity, face/index validity, and closed edge topology for this fixture. They do not establish physical fit or slicer compatibility across versions.
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `-o` | `<input>_noams.3mf` | Output file path |
-| `--depth N` | `1.0` | Cavity/plug depth in mm |
-| `--clearance N` | `0.15` | Plug-to-cavity clearance gap in mm |
-| `--snap N` | `0.15` | Snap ridge interference in mm |
-| `--peg` | off | Enable cylinder peg connectors |
-| `--peg-radius N` | `1.5` | Peg radius in mm |
-| `--peg-length N` | `3.0` | Peg length in mm |
-| `--bed-size WxD` | `256x256` | Build plate size in mm |
-| `--no-orient` | off | Disable print orientation optimization |
-| `--no-cavity` | off | Flat caps only (no cavity/plug geometry) |
-| `--no-close` | off | Raw open patches (no closing geometry) |
-| `--no-auto-split` | off | Disable protrusion detection |
-| `--min-component N` | `50` | Minimum triangle count per component |
+For color separation alone, without added geometry:
 
-## Requirements
+```bash
+ams2noams demo/two-color-cube.3mf -o demo/surfaces.3mf --no-close --no-auto-split --no-orient
+```
 
-- Python 3
-- numpy
+This preserves source triangles as open color patches and is useful for inspecting the segmentation stage, not printing solid parts.
 
-## Status
+## What the project demonstrates
 
-| Phase | Description | Status |
-|-------|-------------|--------|
-| 1 | Color separation | Done |
-| 2 | Depth-offset cavity/plug | Done |
-| 3 | Connectors & tolerances | Done |
-| 4a | Connected-component splitting + protrusion detection | Done |
-| 4b–d | Full automation (assembly order, naming, orientation, plates, wraparound) | Done |
+- **Mesh processing:** paint decoding, color grouping, connected components, and boundary loops.
+- **Geometry construction:** normal-based offsets, tapered walls, and optional snap/peg geometry without a boolean-mesh dependency.
+- **Heuristic planning:** protrusion detection, insertion-dependency ordering, overhang-based orientation, and suggested plate grouping.
+- **Reliable file handling:** explicit input constraints, validated numeric arguments, and atomic output replacement. The source file cannot be overwritten.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed specifications.
+The core uses Python and NumPy. See [ARCHITECTURE.md](ARCHITECTURE.md) for the pipeline and its boundaries.
+
+## Input contract and limits
+
+Supported input has one build item, one mesh (inline or one external component), millimeter units, and simple per-triangle Bambu `paint_color` assignments. Build translation is accepted; non-identity build rotation/scale and component transforms are rejected. Multiple mesh objects/components are rejected rather than silently merged. A model with no paint attributes becomes a single-color input.
+
+- Subdivided/mixed paint encodings fall back to the default extruder, with a warning.
+- Boundary closure is heuristic. Concave caps, self-intersections, undercuts, clearance, and physical insertion are not fully validated.
+- Closed directed-edge topology is necessary but does not prove a valid printable solid. Invalid topology produces a warning; inspect the resulting file.
+- Snap features and pegs are experimental. Pegs are appended geometry, not a robust boolean union with the plug.
+- Assembly order is a bounding-box heuristic; cycles are reported and broken deterministically.
+- Plate grouping is advisory metadata. The tool does not pack parts into nonoverlapping bed coordinates; arrange them in the slicer.
+- Orientation is heuristic and may change the assembled preview. Use `--no-orient` to preserve it.
+- No physical-print acceptance or broad performance benchmark is claimed. Large archives are processed in memory; use trusted local models.
+
+## Useful options
+
+| Option | Purpose |
+| --- | --- |
+| `--depth 1.0` | Candidate cavity/plug depth in mm |
+| `--clearance 0.15` | Candidate fit gap in mm |
+| `--no-snap` | Disable snap ridge |
+| `--peg` | Enable experimental cylindrical connectors |
+| `--no-smooth` | Preserve boundary vertices |
+| `--slide-mode auto\|normal\|uniform` | Select offset direction heuristic |
+| `--no-auto-split` | Disable body protrusion splitting |
+| `--no-orient` | Preserve original orientation |
+| `--bed-size 256x256` | Bed footprint for advisory plate grouping |
+| `--no-cavity` | Close with flat centroid caps |
+| `--no-close` | Export open color patches |
+
+Run `ams2noams --help` for all parameters. Existing output files are replaced only after a complete archive is written; use a new output name to retain prior results.
+
+## Repository
+
+- `ams2noams.py`: CLI and geometry implementation.
+- `examples/make_demo.py`: original sample generator.
+- `tests/test_conversion.py`: CLI and geometry regression tests.
+- `pyproject.toml`: installable package and dependency declaration.
+
+The example contains no third-party character models. This repository currently makes no open-source license grant; choose a license before distribution for reuse.
