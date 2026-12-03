@@ -186,6 +186,7 @@ def read_source_model(zf):
         die("Only identity rotation/scale with optional build translation is supported")
     target_objectid = item.get("objectid")
     mesh_model_path = None
+    mesh_object_id = target_objectid
 
     for obj in objects:
         if obj.get("id") == target_objectid:
@@ -198,6 +199,9 @@ def read_source_model(zf):
                 if comp is not None:
                     if comp.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0") != "1 0 0 0 1 0 0 0 1 0 0 0":
                         die("Non-identity component transforms are not supported")
+                    mesh_object_id = comp.get("objectid")
+                    if not mesh_object_id:
+                        die("Component is missing objectid")
                     path = comp.get(f"{{{NS_PROD}}}path", "")
                     if path.startswith("/"):
                         path = path[1:]
@@ -213,7 +217,7 @@ def read_source_model(zf):
     if mesh_model_path not in zf.namelist():
         die(f"Referenced model file not found in archive: {mesh_model_path}")
 
-    return mesh_model_path, build_transform, "\n".join(metadata_lines)
+    return mesh_model_path, build_transform, "\n".join(metadata_lines), mesh_object_id
 
 
 def read_default_extruder(zf):
@@ -232,29 +236,34 @@ def read_default_extruder(zf):
     return 1
 
 
-def parse_mesh(zf, path):
+def parse_mesh(zf, path, object_id=None):
+    with zf.open(path) as source:
+        root = ET.parse(source).getroot()
+    if root.get("unit", "millimeter") != "millimeter":
+        die("Only millimeter input models are supported, including external models")
+    resources = root.find(f"{{{NS_CORE}}}resources")
+    objects = resources.findall(f"{{{NS_CORE}}}object") if resources is not None else []
+    if object_id is not None:
+        objects = [obj for obj in objects if obj.get("id") == object_id]
+    if len(objects) != 1:
+        die(f"Expected one referenced mesh object (objectid={object_id})")
+    meshes = objects[0].findall(f"{{{NS_CORE}}}mesh")
+    if len(meshes) != 1:
+        die("Referenced object must contain exactly one mesh")
+    mesh = meshes[0]
     vertices = []
     triangles = []
-
-    mesh_count = 0
-    with zf.open(path) as f:
-        for event, elem in ET.iterparse(f, events=("end",)):
-            tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-            if tag == "mesh":
-                mesh_count += 1
-            if tag == "vertex":
-                vertices.append((elem.get("x"), elem.get("y"), elem.get("z")))
-                elem.clear()
-            elif tag == "triangle":
-                v1 = int(elem.get("v1"))
-                v2 = int(elem.get("v2"))
-                v3 = int(elem.get("v3"))
-                pc = elem.get("paint_color")
-                triangles.append((v1, v2, v3, pc))
-                elem.clear()
-
-    if mesh_count != 1:
-        die("Exactly one mesh per input model is supported")
+    for vertex in mesh.findall(f"{{{NS_CORE}}}vertices/{{{NS_CORE}}}vertex"):
+        coordinates = tuple(vertex.get(axis) for axis in ("x", "y", "z"))
+        if any(value is None for value in coordinates):
+            die("Vertex must have x, y, and z attributes")
+        vertices.append(coordinates)
+    for triangle in mesh.findall(f"{{{NS_CORE}}}triangles/{{{NS_CORE}}}triangle"):
+        indices = tuple(triangle.get(axis) for axis in ("v1", "v2", "v3"))
+        if any(value is None for value in indices):
+            die("Triangle must have v1, v2, and v3 attributes")
+        a, b, c = map(int, indices)
+        triangles.append((a, b, c, triangle.get("paint_color")))
     if not vertices or not triangles:
         die("Mesh must contain vertices and triangles")
     coordinates = np.asarray(vertices, dtype=float)
@@ -1982,11 +1991,11 @@ def main():
 
     with zipfile.ZipFile(args.input, "r") as zf:
         validate_input(zf)
-        mesh_model_path, build_transform, metadata_xml = read_source_model(zf)
+        mesh_model_path, build_transform, metadata_xml, mesh_object_id = read_source_model(zf)
         default_extruder = read_default_extruder(zf)
 
         print(f"Parsing mesh: {mesh_model_path} ...", file=sys.stderr)
-        vertices, triangles = parse_mesh(zf, mesh_model_path)
+        vertices, triangles = parse_mesh(zf, mesh_model_path, mesh_object_id)
 
     print(f"  {len(vertices):,} vertices, {len(triangles):,} triangles", file=sys.stderr)
 

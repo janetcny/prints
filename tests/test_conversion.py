@@ -85,6 +85,51 @@ class ConversionTests(unittest.TestCase):
             self.assertTrue(converter.verify_watertight({'tris':tetra}, 'tetra'))
             self.assertFalse(converter.verify_watertight({'tris':tetra+tetra}, 'duplicate'))
 
+    def rewrite_model(self, transform):
+        with zipfile.ZipFile(self.source) as z:
+            files = {name: z.read(name) for name in z.namelist()}
+        files['3D/3dmodel.model'] = transform(files['3D/3dmodel.model'].decode()).encode()
+        with zipfile.ZipFile(self.source, 'w') as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+
+    def test_missing_mesh_attributes_fail_cleanly(self):
+        for attribute in ('v1="0"', 'x="0"'):
+            with self.subTest(attribute=attribute):
+                make_demo(self.source)
+                self.rewrite_model(lambda xml: xml.replace(attribute, '', 1))
+                run = self.run_cli()
+                self.assertEqual(run.returncode, 1)
+                self.assertNotIn('Traceback', run.stderr)
+                self.assertFalse(self.output.exists())
+
+    def external_model(self, object_id='1', unit='millimeter'):
+        with zipfile.ZipFile(self.source) as z:
+            files = {name: z.read(name) for name in z.namelist()}
+        external = files['3D/3dmodel.model'].decode().replace('unit="millimeter"', f'unit="{unit}"')
+        wrapper = f'<model xmlns="{converter.NS_CORE}" xmlns:p="{converter.NS_PROD}" unit="millimeter"><resources><object id="2"><components><component objectid="{object_id}" p:path="/3D/Objects/source.model"/></components></object></resources><build><item objectid="2"/></build></model>'
+        files['3D/3dmodel.model'] = wrapper.encode()
+        files['3D/Objects/source.model'] = external.encode()
+        with zipfile.ZipFile(self.source, 'w') as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+
+    def test_external_component_resolves_exact_object_and_units(self):
+        for object_id, unit in [('999','millimeter'), ('1','inch')]:
+            with self.subTest(object_id=object_id,unit=unit):
+                make_demo(self.source)
+                self.external_model(object_id, unit)
+                run = self.run_cli('--no-close', '--no-auto-split')
+                self.assertEqual(run.returncode, 1)
+                self.assertNotIn('Traceback', run.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_external_millimeter_mesh_converts(self):
+        self.external_model()
+        run = self.run_cli('--no-close', '--no-auto-split', '--no-orient')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(sorted(m['face_count'] for m in self.meshes()), [2, 10])
+
     def test_invalid_zip_is_a_clean_error(self):
         self.source.write_bytes(b'not a zip')
         run = self.run_cli()
